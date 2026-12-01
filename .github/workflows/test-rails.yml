@@ -25,8 +25,10 @@ on:
         type: string
         default: "1.65.1"
     secrets:
+      # Optional: specs should not need production secrets. Runs Dependabot
+      # triggers get no Actions secrets, so a required key fails them all.
       RAILS_MASTER_KEY:
-        required: true
+        required: false
 
 env:
   RAILS_ENV: test
