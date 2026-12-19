@@ -1,0 +1,83 @@
+name: CDK deploy all stacks
+
+# Deploys every stack of the CDK app in ./cdk (or those STACK_SELECTOR matches),
+# meant to run on each push to main. Stacks without changes are no-ops:
+# CloudFormation reports "no changes" and nothing is touched.
+#
+# Unlike cdk-deploy.yml (one named stack, used by mdk, esd and rds-backup), this
+# installs private @nasmorn packages and pins third-party actions to commit SHAs,
+# like cdk-diff.yml. Usage: README.md, "CDK deploy on merge".
+#
+# Safety comes from the pull request: cdk-diff.yml shows the change and fails
+# on destroys/replacements. Deploys run with --require-approval never.
+
+on:
+  workflow_call:
+    inputs:
+      AWS_REGION:
+        required: true
+        type: string
+      STACK_SELECTOR:
+        description: "Stacks to deploy, e.g. 'Imagor*'. Empty: all stacks."
+        required: false
+        type: string
+        default: ""
+    secrets:
+      AWS_ACCESS_KEY_ID:
+        required: true
+      AWS_SECRET_ACCESS_KEY:
+        required: true
+
+jobs:
+  deploy:
+    name: cdk deploy
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      packages: read
+    # One deploy per repository at a time. Never cancel a running deploy: the
+    # CloudFormation update would carry on and the next run would hit
+    # UPDATE_IN_PROGRESS. A newer queued run replaces an older queued one,
+    # which is fine because it deploys a later main.
+    concurrency:
+      group: cdk-deploy-all-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js environment
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          cache: "npm"
+          cache-dependency-path: cdk/package-lock.json
+          # Private @nasmorn packages (e.g. @nasmorn/cdk-constructs) come from GitHub Packages.
+          # The caller must grant `packages: read`, and the package must give the
+          # calling repository Actions access.
+          registry-url: https://npm.pkg.github.com
+          scope: "@nasmorn"
+
+      - name: Install dependencies
+        working-directory: ./cdk
+        run: npm ci
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ inputs.AWS_REGION }}
+
+      - name: cdk deploy
+        working-directory: ./cdk
+        env:
+          STACK_SELECTOR: ${{ inputs.STACK_SELECTOR }}
+        run: |
+          if [ -n "$STACK_SELECTOR" ]; then
+            npx cdk deploy "$STACK_SELECTOR" --profile "" --require-approval never --ci
+          else
+            npx cdk deploy --all --profile "" --require-approval never --ci
+          fi
