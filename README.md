@@ -33,3 +33,29 @@ jobs:
 ```
 
 The credentials need read access to CloudFormation and the CDK bootstrap roles. By default the action diffs through a change set, which it creates and then deletes; the change set is never executed.
+
+## CDK deploy on merge
+
+`cdk-deploy-all.yml` deploys every stack of the CDK app in `cdk/` (or those `STACK_SELECTOR` matches). Run it on each push to `main`: stacks without changes are no-ops. Deploys are serialized per repository and never cancelled mid-way. It runs with `--require-approval never`, so review happens on the pull request, through `cdk-diff.yml`.
+
+In the calling repo, `.github/workflows/cdk-deploy.yml`:
+
+```yaml
+name: CDK deploy
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  deploy:
+    uses: nasmorn/actions/.github/workflows/cdk-deploy-all.yml@main
+    with:
+      AWS_REGION: eu-central-1
+      # STACK_SELECTOR: 'Imagor*'   # default: all stacks
+    permissions:
+      contents: read
+      packages: read
+    secrets: inherit
+```
+
+The credentials need to assume the CDK bootstrap roles (deploy, file publishing, lookup).
