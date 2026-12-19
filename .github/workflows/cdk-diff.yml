@@ -1,12 +1,14 @@
 name: CDK diff on a pull request
 
 # Synthesizes the CDK app in ./cdk and posts what each stack would change in AWS
-# as a comment on the pull request (corymhall/cdk-diff-action), one comment per
+# as a comment on the pull request (corymhall/cdk-diff-action, vendored in
+# cdk-diff-action/), one comment per
 # stage, updated on every push. Fails when a change would destroy or replace a
 # resource whose type is not in ALLOWED_DESTROY_TYPES.
 #
 # Adapted from thrilltech-io/aws-thrilltech-deploy (cdk-diff.yml and
 # template-cdk-diff.yml), without its inventory CLI. Usage: README.md, "CDK diff".
+# Third-party actions are pinned to commit SHAs; update them deliberately.
 
 on:
   workflow_call:
@@ -47,10 +49,10 @@ jobs:
       pull-requests: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js environment
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
           cache: "npm"
@@ -68,7 +70,7 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v6
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
@@ -86,7 +88,8 @@ jobs:
           fi
 
       - name: cdk diff
-        uses: corymhall/cdk-diff-action@v2
+        # Our vendored copy (cdk-diff-action/VENDORED.md), not the upstream action.
+        uses: nasmorn/actions/cdk-diff-action@main
         with:
           githubToken: ${{ secrets.GITHUB_TOKEN }}
           cdkOutDir: ./cdk/cdk.out

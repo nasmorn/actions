@@ -10,6 +10,8 @@ This repo contains shared Github actions in `/workflows`
 
 `cdk-diff.yml` posts each stack's AWS changes as a comment on a pull request. It updates the comment on every push, and fails the check when a change would destroy or replace a resource whose type isn't in `ALLOWED_DESTROY_TYPES`. It expects the CDK app in `cdk/` with a `package-lock.json`. Adapted from thrilltech's `aws-thrilltech-deploy`.
 
+The commenting action, `corymhall/cdk-diff-action`, is vendored in `cdk-diff-action/` and checked against upstream (`cdk-diff-action/VENDORED.md`). The workflow's other actions are pinned to commit SHAs.
+
 In the calling repo, `.github/workflows/cdk-diff.yml`:
 
 ```yaml
