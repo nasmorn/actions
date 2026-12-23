@@ -14,6 +14,11 @@ name: CDK deploy all stacks
 on:
   workflow_call:
     inputs:
+      AWS_ROLE_ARN:
+        description: "IAM role to assume through GitHub's OIDC provider; the caller's job must grant `id-token: write`. Empty: the AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY secrets (being phased out)."
+        required: false
+        type: string
+        default: ""
       AWS_REGION:
         required: true
         type: string
@@ -24,17 +29,20 @@ on:
         default: ""
     secrets:
       AWS_ACCESS_KEY_ID:
-        required: true
+        required: false
       AWS_SECRET_ACCESS_KEY:
-        required: true
+        required: false
 
 jobs:
   deploy:
     name: cdk deploy
     runs-on: ubuntu-26.04
-    permissions:
-      contents: read
-      packages: read
+    # No permissions block while callers move from the AWS keys to AWS_ROLE_ARN: a
+    # nested job that asks for `id-token: write` fails to start in a caller that
+    # doesn't grant it. So the job gets the caller's permissions. Callers grant
+    # `contents: read`, `packages: read`,
+    # and `id-token: write` with AWS_ROLE_ARN. Restore the block, with id-token,
+    # once every caller passes a role.
     # One deploy per repository at a time. Never cancel a running deploy: the
     # CloudFormation update would carry on and the next run would hit
     # UPDATE_IN_PROGRESS. A newer queued run replaces an older queued one,
@@ -64,7 +72,16 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Configure AWS credentials
+      - name: Configure AWS credentials (OIDC role)
+        if: inputs.AWS_ROLE_ARN != ''
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ inputs.AWS_ROLE_ARN }}
+          role-duration-seconds: 7200
+          aws-region: ${{ inputs.AWS_REGION }}
+
+      - name: Configure AWS credentials (access keys)
+        if: inputs.AWS_ROLE_ARN == ''
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
