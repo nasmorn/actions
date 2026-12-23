@@ -3,6 +3,11 @@ name: Build and publish Dockerimage for rails to AWS ECR
 on:
   workflow_call:
     inputs:
+      AWS_ROLE_ARN:
+        description: "IAM role to assume through GitHub's OIDC provider; the caller's job must grant `id-token: write`. Empty: the AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY secrets (being phased out)."
+        required: false
+        type: string
+        default: ""
       AWS_REGION:
         required: true
         type: string
@@ -19,9 +24,9 @@ on:
         default: false
     secrets:
       AWS_ACCESS_KEY_ID:
-        required: true
+        required: false
       AWS_SECRET_ACCESS_KEY:
-        required: true
+        required: false
       RAILS_MASTER_KEY:
         required: true
     outputs:
@@ -39,8 +44,12 @@ jobs:
     outputs:
       IMAGE: ${{ steps.build.outputs.IMAGE }}
       IMAGE_TAG: ${{ steps.build.outputs.IMAGE_TAG }}
-    permissions:
-      contents: read
+    # No permissions block while callers move from the AWS keys to AWS_ROLE_ARN: a
+    # nested job that asks for `id-token: write` fails to start in a caller that
+    # doesn't grant it. So the job gets the caller's permissions. Callers grant
+    # `contents: read`,
+    # and `id-token: write` with AWS_ROLE_ARN. Restore the block, with id-token,
+    # once every caller passes a role.
 
     steps:
       - name: Checkout repository
@@ -61,7 +70,16 @@ jobs:
         if: inputs.LAYER_CACHE
         uses: crazy-max/ghaction-github-runtime@v4
 
-      - name: Configure AWS credentials
+      - name: Configure AWS credentials (OIDC role)
+        if: inputs.AWS_ROLE_ARN != ''
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ inputs.AWS_ROLE_ARN }}
+          aws-region: ${{ inputs.AWS_REGION }}
+          mask-aws-account-id: false
+
+      - name: Configure AWS credentials (access keys)
+        if: inputs.AWS_ROLE_ARN == ''
         uses: aws-actions/configure-aws-credentials@v6
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}

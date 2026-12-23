@@ -3,6 +3,11 @@ name: Deploy the cdk stack
 on:
   workflow_call:
     inputs:
+      AWS_ROLE_ARN:
+        description: "IAM role to assume through GitHub's OIDC provider; the caller's job must grant `id-token: write`. Empty: the AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY secrets (being phased out)."
+        required: false
+        type: string
+        default: ""
       STACK_NAME:
         required: true
         type: string
@@ -11,9 +16,9 @@ on:
         type: string
     secrets:
       AWS_ACCESS_KEY_ID:
-        required: true
+        required: false
       AWS_SECRET_ACCESS_KEY:
-        required: true
+        required: false
 
 jobs:
   aws_cdk:
@@ -33,7 +38,15 @@ jobs:
         working-directory: ./cdk
         run: npm install
 
-      - name: Configure AWS credentials
+      - name: Configure AWS credentials (OIDC role)
+        if: inputs.AWS_ROLE_ARN != ''
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ inputs.AWS_ROLE_ARN }}
+          aws-region: ${{ inputs.AWS_REGION }}
+
+      - name: Configure AWS credentials (access keys)
+        if: inputs.AWS_ROLE_ARN == ''
         uses: aws-actions/configure-aws-credentials@v6
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
