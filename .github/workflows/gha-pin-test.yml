@@ -1,0 +1,23 @@
+# Tests gha-pin and runs its report action on nasmorn/actions itself.
+name: gha-pin test
+on:
+  push:
+    branches: [main]
+    paths: [gha-pin/**, .github/workflows/gha-pin-test.yml]
+  pull_request:
+    paths: [gha-pin/**, .github/workflows/gha-pin-test.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Unit tests
+        run: python3 gha-pin/test_gha_pin.py -v
+      - name: The action on this repo
+        uses: ./gha-pin

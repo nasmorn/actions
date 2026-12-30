@@ -1,0 +1,26 @@
+# .github/dependabot.yml: keeps the SHA pins of a repo's GitHub Actions current.
+# Template: nasmorn/actions gha-pin/templates/dependabot.yml (see gha-pin/README.md,
+# "Updates: Dependabot"). Dependabot has no shared config, so each repo has its own copy.
+# A repo that has a dependabot.yml already: add or adjust only the github-actions entry.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    # "/" covers .github/workflows. Add each local composite action folder, e.g.
+    # /.github/actions/setup, if the repo has any.
+    directories:
+      - /
+    schedule:
+      interval: weekly
+      day: monday
+    # A version is offered only once its release is 3 days old.
+    cooldown:
+      default-days: 3
+    groups:
+      actions:
+        update-types: [minor, patch]
+    ignore:
+      # Majors are deliberate upgrades; the weekly pinning report lists them.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      # Roman's shared workflows stay on @main by design.
+      - dependency-name: "nasmorn/*"

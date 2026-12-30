@@ -1,0 +1,50 @@
+# gha-pin report: a composite action, nasmorn/actions/gha-pin. It runs the gha-pin file next
+# to it (doc: README.md here). Changes nothing in the repo.
+name: gha-pin report
+description: >-
+  Report the GitHub Action refs of the checked-out repo in the job summary: unpinned refs,
+  pins with a newer version (within the major and across majors), newer versions held
+  back by the cooldown, and what the actions pull in themselves (nested actions, Docker
+  images on a tag, run-time downloads). Changes nothing.
+inputs:
+  path:
+    description: Repository root to scan (its .github and a root action.yml)
+    default: .
+  min-age-hours:
+    description: Cooldown; a version whose commit is younger is reported as held
+    default: "72"
+  include-first-party:
+    description: Also report refs of the repo's own owner (e.g. nasmorn/actions@main)
+    default: "false"
+  fail-on-unpinned:
+    description: Fail the step when a ref is not pinned to a SHA
+    default: "false"
+  nested:
+    description: Audit what the actions pull in themselves
+    default: "true"
+  fail-on-nested:
+    description: Fail the step on a nested action not on a SHA or a Docker image on a tag
+    default: "false"
+  token:
+    description: Token for the GitHub API (reads tags and commits of the actions used)
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    - name: Pinning report
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        GHA_PIN_PATH: ${{ inputs.path }}
+        GHA_PIN_MIN_AGE: ${{ inputs.min-age-hours }}
+        GHA_PIN_FIRST_PARTY: ${{ inputs.include-first-party }}
+        GHA_PIN_FAIL_UNPINNED: ${{ inputs.fail-on-unpinned }}
+        GHA_PIN_NESTED: ${{ inputs.nested }}
+        GHA_PIN_FAIL_NESTED: ${{ inputs.fail-on-nested }}
+      run: |
+        args=(report --repo "$GHA_PIN_PATH" --min-age-hours "$GHA_PIN_MIN_AGE")
+        [ "$GHA_PIN_FIRST_PARTY" = true ] && args+=(--include-first-party)
+        [ "$GHA_PIN_FAIL_UNPINNED" = true ] && args+=(--fail-on-unpinned)
+        [ "$GHA_PIN_NESTED" = false ] && args+=(--no-nested)
+        [ "$GHA_PIN_FAIL_NESTED" = true ] && args+=(--fail-on-nested)
+        python3 "$GITHUB_ACTION_PATH/gha-pin" "${args[@]}"

@@ -53,26 +53,26 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # Only a platform the runner can't build natively needs emulation
       - name: Set up QEMU
         if: inputs.PLATFORM != 'linux/amd64' && inputs.PLATFORM != 'linux/arm64'
-        uses: docker/setup-qemu-action@v4
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
 
       # The layer cache needs the docker-container driver
       - name: Set up Docker Buildx
         if: inputs.LAYER_CACHE || (inputs.PLATFORM != 'linux/amd64' && inputs.PLATFORM != 'linux/arm64')
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       # Exposes the cache credentials to the docker buildx run step below
       - name: Expose GitHub Actions runtime for the layer cache
         if: inputs.LAYER_CACHE
-        uses: crazy-max/ghaction-github-runtime@v4
+        uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4
 
       - name: Configure AWS credentials (OIDC role)
         if: inputs.AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@v6
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6
         with:
           role-to-assume: ${{ inputs.AWS_ROLE_ARN }}
           aws-region: ${{ inputs.AWS_REGION }}
@@ -80,7 +80,7 @@ jobs:
 
       - name: Configure AWS credentials (access keys)
         if: inputs.AWS_ROLE_ARN == ''
-        uses: aws-actions/configure-aws-credentials@v6
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
@@ -89,7 +89,7 @@ jobs:
 
       - name: Login to Amazon ECR
         id: login-ecr
-        uses: aws-actions/amazon-ecr-login@v2.1.7
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
 
       - name: Build, tag, and push to repository
         id: build
