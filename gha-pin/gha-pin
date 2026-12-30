@@ -1,0 +1,871 @@
+#!/usr/bin/env python3
+"""gha-pin: pin GitHub Actions to commit SHAs, bump the pins after a cooldown, and report.
+
+GitHub Actions have no lockfile: `uses: owner/repo@v4` runs whatever the tag points at when
+the job starts, so whoever controls that tag controls your CI. Pinning to a 40-hex commit
+SHA freezes the code; the version stays as a `# v4` comment, which `update` reads.
+
+    uses: actions/checkout@v4   ->   uses: actions/checkout@<sha> # v4
+
+Commands (run in a repo, or pass --repo PATH; PATHS default to <repo>/.github plus a root
+action.yml):
+  pin    [--check]           pin every third-party ref still on a tag or branch
+  check                      same as `pin --check`: report only, exit 1 if anything is unpinned
+  update [--force] [--allow-major] [--action OWNER/REPO] [--min-age-hours N]
+                             dry run by default: move pins to the newest tag of the same major
+                             whose commit is at least N hours old (default 72); newer but too
+                             fresh tags are "held". Never downgrades. --force writes.
+  report [--summary FILE] [--fail-on-unpinned] [--fail-on-nested] [--no-nested] [--min-age-hours N]
+                             Markdown report (unpinned refs, updates within and across majors,
+                             held by the cooldown, and the nested audit). Changes nothing.
+                             Writes to FILE, else to $GITHUB_STEP_SUMMARY when set, and stdout.
+  audit  [--fail]            only the nested audit: what the pinned actions pull in themselves
+                             (nested uses:, Docker images on a tag, run-time downloads)
+
+First-party refs (owner = the repo's own GitHub owner, e.g. nasmorn/actions/...@main in a
+nasmorn repo) are left alone unless --include-first-party; --owner sets the owner.
+
+GitHub access, first that applies: $GH_TOKEN or $GITHUB_TOKEN (REST directly, as in CI);
+else `gh api` with GH_REPO set to this repo, so agentgh hands out this project's token;
+else (or with --anonymous) unauthenticated REST, 60 requests an hour.
+
+Exit codes: 0 ok, 1 `check`/--fail-on-unpinned found unpinned refs or bad usage,
+2 a ref could not be resolved (the rest is still done and reported).
+
+Lives in nasmorn/actions, gha-pin/ (tests: gha-pin/test_gha_pin.py, doc: gha-pin/README.md);
+the composite action there (gha-pin/action.yml) runs this file. Locally:
+~/dev/actions/gha-pin/gha-pin.
+"""
+import argparse
+import base64
+import datetime as dt
+import json
+import os
+import posixpath
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+VERSION = "1.1.0"
+SHA_RE = re.compile(r"^[0-9a-f]{40}$", re.I)
+# (1) prefix up to `uses:` and an optional opening quote, (2) the ref, (3) closing quote and
+# spaces, (4) an existing comment.
+USES_RE = re.compile(r"""^(\s*(?:-\s*)?uses:\s*["']?)([^"'#\s]+)(["']?[ \t]*)(#.*)?$""")
+SEMVER_RE = re.compile(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?$")
+
+
+# ---------------------------------------------------------------- parsing (pure)
+
+class Ref:
+    def __init__(self, owner, repo, subpath, version):
+        self.owner, self.repo, self.subpath, self.version = owner, repo, subpath, version
+
+    @property
+    def action(self):
+        return "%s/%s" % (self.owner, self.repo)
+
+    def __eq__(self, o):
+        return isinstance(o, Ref) and vars(self) == vars(o)
+
+    def __repr__(self):
+        return "Ref(%s%s@%s)" % (self.action, self.subpath, self.version)
+
+
+def parse_ref(ref):
+    """owner/repo[/path]@version -> Ref; None for local (./), docker:// and malformed refs."""
+    if ref.startswith(("./", "../")) or ref.startswith("docker://"):
+        return None
+    at = ref.rfind("@")
+    if at <= 0:
+        return None
+    segs = ref[:at].split("/")
+    if len(segs) < 2 or not segs[0] or not segs[1]:
+        return None
+    sub = "/" + "/".join(segs[2:]) if len(segs) > 2 else ""
+    return Ref(segs[0], segs[1], sub, ref[at + 1:])
+
+
+def comment_label(comment):
+    """'# v4 keep for X' -> ('v4', 'keep for X'); no comment -> (None, '')."""
+    if not comment:
+        return None, ""
+    body = comment.lstrip("#").strip()
+    if not body:
+        return None, ""
+    first, _, rest = body.partition(" ")
+    return first, rest.strip()
+
+
+class Semver(tuple):
+    """(major, minor, patch) with the original tag in .raw."""
+
+    def __new__(cls, major, minor, patch, raw):
+        s = super().__new__(cls, (major, minor, patch))
+        s.raw = raw
+        return s
+
+    major = property(lambda s: s[0])
+
+
+def parse_semver(tag):
+    """'v4', 'v4.2', '4.2.1' -> Semver; None for pre-releases and other tags."""
+    m = SEMVER_RE.match(tag or "")
+    if not m:
+        return None
+    return Semver(int(m.group(1)), int(m.group(2) or 0), int(m.group(3) or 0), tag)
+
+
+def rank_tags(tags, current_major, allow_major):
+    """Semver tags newest first; same major as current_major unless allow_major."""
+    out = [s for s in map(parse_semver, tags) if s and (allow_major or s.major == current_major)]
+    # On equal versions prefer the most specific tag (v4.2.1 over v4.2 over v4).
+    return sorted(out, key=lambda s: (s, s.raw.count(".")), reverse=True)
+
+
+def majors(tags):
+    return sorted({s.major for s in map(parse_semver, tags) if s})
+
+
+def is_mature(date, min_age_hours, now):
+    return (now - date).total_seconds() >= min_age_hours * 3600
+
+
+def age_hours(date, now):
+    return int((now - date).total_seconds() // 3600)
+
+
+def render_uses(prefix, ref_text, label, rest):
+    """Rebuild a uses: line, closing a quote the prefix opened."""
+    quote = prefix[-1] if prefix[-1:] in ("'", '"') else ""
+    comment = "# " + label + (" " + rest if rest else "")
+    return "%s%s%s %s" % (prefix, ref_text, quote, comment)
+
+
+# ---------------------------------------------------------------- files
+
+def yaml_files(target):
+    if os.path.isfile(target):
+        return [target] if re.search(r"\.ya?ml$", target) else []
+    out = []
+    for d, dirs, files in os.walk(target):
+        dirs.sort()
+        out += [os.path.join(d, f) for f in sorted(files) if re.search(r"\.ya?ml$", f)]
+    return out
+
+
+class Occurrence:
+    """One third-party uses: line."""
+
+    def __init__(self, file, index, prefix, ref, label, rest):
+        self.file, self.index, self.prefix, self.ref = file, index, prefix, ref
+        self.label, self.rest = label, rest  # version label (comment or the ref) and comment tail
+
+    @property
+    def pinned(self):
+        return bool(SHA_RE.match(self.ref.version))
+
+
+class Scan:
+    def __init__(self, files, first_party_owner=None, include_first_party=False):
+        self.files = files
+        self.lines = {}  # file -> [lines without newline]
+        self.newline = {}  # file -> "\n" or "\r\n"
+        self.occs = []
+        self.skipped = set()  # local / docker
+        self.first_party = set()  # refs left alone by policy
+        fp = (first_party_owner or "").lower()
+        for f in files:
+            with open(f, encoding="utf-8", newline="") as fh:
+                text = fh.read()
+            nl = "\r\n" if "\r\n" in text else "\n"
+            lines = text.split(nl)
+            self.lines[f], self.newline[f] = lines, nl
+            for i, line in enumerate(lines):
+                m = USES_RE.match(line)
+                if not m:
+                    continue
+                ref = parse_ref(m.group(2))
+                if not ref:
+                    self.skipped.add(m.group(2))
+                    continue
+                if fp and ref.owner.lower() == fp and not include_first_party:
+                    self.first_party.add(m.group(2))
+                    continue
+                if SHA_RE.match(ref.version):
+                    label, rest = comment_label(m.group(4))
+                    label = label or ref.version  # a bare sha: nothing to follow
+                else:  # on a tag or branch: that is the label; keep any comment after it
+                    label, rest = ref.version, (m.group(4) or "").lstrip("#").strip()
+                self.occs.append(Occurrence(f, i, m.group(1), ref, label, rest))
+
+    def set_line(self, occ, sha, label):
+        r = occ.ref
+        self.lines[occ.file][occ.index] = render_uses(
+            occ.prefix, "%s%s@%s" % (r.action, r.subpath, sha), label, occ.rest)
+
+    def write(self, files):
+        for f in files:
+            with open(f, "w", encoding="utf-8", newline="") as fh:
+                fh.write(self.newline[f].join(self.lines[f]))
+
+
+# ---------------------------------------------------------------- GitHub
+
+class ResolveError(Exception):
+    pass
+
+
+class GitHub:
+    """Minimal REST client; see the module doc for how it authenticates."""
+
+    API = "https://api.github.com/"
+
+    def __init__(self, repo_slug=None, anonymous=False):
+        self.repo_slug = repo_slug
+        self.token = None if anonymous else (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN"))
+        if self.token:
+            self.mode = "token"
+        elif not anonymous and shutil.which("gh"):
+            self.mode = "gh"  # agentgh's gh in an agent session, else the owner's own login
+        else:
+            self.mode = "anonymous"
+        self._commits, self._tags, self._files = {}, {}, {}
+
+    def describe(self):
+        return {"token": "token from $GH_TOKEN/$GITHUB_TOKEN",
+                "gh": "gh api (GH_REPO=%s)" % (self.repo_slug or "cwd origin"),
+                "anonymous": "unauthenticated (60 requests/hour)"}[self.mode]
+
+    def get(self, path, what):
+        if self.mode == "gh":
+            return self._gh(path, what)
+        req = urllib.request.Request(self.API + path, headers={
+            "Accept": "application/vnd.github+json", "User-Agent": "gha-pin/" + VERSION,
+            "X-GitHub-Api-Version": "2022-11-28"})
+        if self.token:
+            req.add_header("Authorization", "Bearer " + self.token)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")
+            raise ResolveError(explain(what, e.code, body, e.headers.get("x-ratelimit-remaining"), self.mode))
+        except urllib.error.URLError as e:
+            raise ResolveError("%s: cannot reach api.github.com (%s)" % (what, e.reason))
+
+    def _gh(self, path, what):
+        env = dict(os.environ)
+        if self.repo_slug:
+            env["GH_REPO"] = self.repo_slug  # agentgh: token for this project's repo
+        p = subprocess.run(["gh", "api", path], capture_output=True, text=True, env=env)
+        if p.returncode == 0:
+            return json.loads(p.stdout or "null")
+        err = (p.stderr or p.stdout).strip()
+        if err.startswith("agentgh:"):
+            raise ResolveError("%s: %s" % (what, err))
+        m = re.search(r"HTTP (\d{3})", err)
+        raise ResolveError(explain(what, int(m.group(1)) if m else 0, err, None, "gh"))
+
+    def commit(self, owner, repo, ref):
+        """(sha, committer date) of any ref; tags are dereferenced."""
+        key = "%s/%s@%s" % (owner, repo, ref)
+        if key not in self._commits:
+            what = "cannot resolve %s" % key
+            d = self.get("repos/%s/%s/commits/%s" % (owner, repo, urllib.parse.quote(ref, safe="")), what)
+            sha = (d or {}).get("sha", "")
+            if not SHA_RE.match(sha):
+                raise ResolveError("%s: GitHub returned no commit sha" % what)
+            date = dt.datetime.fromisoformat(d["commit"]["committer"]["date"].replace("Z", "+00:00"))
+            self._commits[key] = (sha.lower(), date)
+            self._commits["%s/%s@%s" % (owner, repo, sha.lower())] = self._commits[key]
+        return self._commits[key]
+
+    def file(self, owner, repo, path, ref):
+        """Text of path at ref, or None if there is no such file."""
+        key = (owner, repo, path, ref)
+        if key not in self._files:
+            what = "cannot read %s/%s/%s@%s" % (owner, repo, path, ref)
+            try:
+                d = self.get("repos/%s/%s/contents/%s?ref=%s" % (
+                    owner, repo, urllib.parse.quote(path), urllib.parse.quote(ref, safe="")), what)
+            except ResolveError as e:
+                if "not found" not in str(e):
+                    raise
+                d = None
+            text = None
+            if isinstance(d, dict) and d.get("encoding") == "base64":
+                text = base64.b64decode(d.get("content", "")).decode("utf-8", "replace")
+            self._files[key] = text
+        return self._files[key]
+
+    def tags(self, owner, repo):
+        """{tag: commit sha}, all pages."""
+        key = "%s/%s" % (owner, repo)
+        if key not in self._tags:
+            out, page = {}, 1
+            while True:
+                batch = self.get("repos/%s/tags?per_page=100&page=%d" % (key, page),
+                                 "cannot list tags of %s" % key) or []
+                for t in batch:
+                    out[t["name"]] = t["commit"]["sha"].lower()
+                if len(batch) < 100:
+                    break
+                page += 1
+            self._tags[key] = out
+        return self._tags[key]
+
+
+def explain(what, code, body, remaining, mode):
+    if code in (404, 422):
+        hint = "GitHub says not found: the tag, branch or repo does not exist, or the repo is private and this token cannot read it"
+    elif code == 401:
+        hint = "the token was refused (401): expired or wrong token"
+    elif code in (403, 429) and (remaining == "0" or "rate limit" in body.lower()):
+        hint = "rate limited (%d)%s" % (code, "; set GH_TOKEN, unauthenticated calls get 60/hour" if mode == "anonymous" else "")
+    elif code == 403:
+        hint = "forbidden (403): the token cannot read this repo"
+    else:
+        hint = body.strip().splitlines()[-1] if body.strip() else "HTTP %s" % code
+    return "%s: %s" % (what, hint)
+
+
+# ---------------------------------------------------------------- analysis
+
+class Analysis:
+    """What `update` and `report` know about one action (owner/repo)."""
+
+    def __init__(self, action, label, occs):
+        self.action, self.label, self.occs = action, label, occs
+        self.current = parse_semver(label)
+        self.majors = []
+        self.status = "uptodate"  # update | uptodate | held | no-tags | error
+        self.target = None  # (tag, sha, date)
+        self.held = None  # (tag, age hours)
+        self.newer_major = None  # (tag, sha, date) newest tag of a higher major
+        self.error = None
+
+
+def group_by_action(occs):
+    groups = {}
+    for o in occs:
+        groups.setdefault((o.ref.action, parse_semver(o.label) is not None), []).append(o)
+    return groups
+
+
+def analyze(occs, gh, min_age_hours, allow_major, now, want_newer_major=False):
+    """Analyses sorted by action. Semver labels follow tags; other labels (a branch such as
+    main) follow what the label resolves to now. Both wait out the cooldown."""
+    out = []
+    for (action, semver), group in sorted(group_by_action(occs).items()):
+        owner, repo = action.split("/")
+        if semver:
+            # the highest version any occurrence is on: never move below it
+            label = max((o.label for o in group), key=lambda l: parse_semver(l))
+        else:
+            label = group[0].label
+        a = Analysis(action, label, group)
+        try:
+            if semver:
+                _analyze_semver(a, gh, owner, repo, min_age_hours, allow_major, now, want_newer_major)
+            else:
+                _analyze_moving(a, gh, owner, repo, min_age_hours, now)
+        except ResolveError as e:
+            a.status, a.error = "error", str(e)
+        out.append(a)
+    return out
+
+
+def _analyze_semver(a, gh, owner, repo, min_age, allow_major, now, want_newer_major):
+    tags = gh.tags(owner, repo)
+    a.majors = majors(tags)
+    cands = rank_tags(tags, a.current.major, allow_major)
+    if not cands:
+        a.status = "no-tags"
+        return
+    newest = None
+    for c in cands:
+        if parse_semver(c.raw) < a.current:
+            break  # never downgrade
+        sha, date = gh.commit(owner, repo, tags[c.raw])
+        if newest is None:
+            newest = (c, sha, date)
+        if is_mature(date, min_age, now):
+            a.target = (c.raw, sha, date)
+            break
+    if newest and newest[0] > a.current and (not a.target or a.target[0] != newest[0].raw):
+        a.held = (newest[0].raw, age_hours(newest[2], now))
+    if want_newer_major and not allow_major:
+        higher = [s for s in rank_tags(tags, 0, True) if s.major > a.current.major]
+        if higher:
+            sha, date = gh.commit(owner, repo, tags[higher[0].raw])
+            a.newer_major = (higher[0].raw, sha, date)
+    if a.target and any(_needs(o, a.target) for o in a.occs):
+        a.status = "update"
+    elif a.held:
+        a.status = "held"
+
+
+def _analyze_moving(a, gh, owner, repo, min_age, now):
+    sha, date = gh.commit(owner, repo, a.label)
+    if is_mature(date, min_age, now):
+        a.target = (a.label, sha, date)
+        if any(_needs(o, a.target) for o in a.occs):
+            a.status = "update"
+    elif any(o.ref.version.lower() != sha for o in a.occs):
+        a.held = (a.label + "@" + sha[:12], age_hours(date, now))
+        a.status = "held"
+
+
+def _needs(occ, target):
+    """An occurrence moves to target if its sha differs and its own version is not newer."""
+    tag, sha, _ = target
+    if occ.ref.version.lower() == sha:
+        return False  # same commit: no relabel churn
+    mine, theirs = parse_semver(occ.label), parse_semver(tag)
+    return not (mine and theirs and mine > theirs)
+
+
+# ---------------------------------------------------------------- nested audit
+
+# What a pinned action pulls in itself, which Dependabot and Renovate never look at: nested
+# `uses:` in composite actions and reusable workflows, Docker images on a tag (`docker://`,
+# `image:`, a Dockerfile's FROM), and run steps that download and run something.
+IMAGE_RE = re.compile(r"""^\s*(?:-\s*)?image:\s*["']?([^"'\s#]+)""")
+FROM_RE = re.compile(r"^\s*FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?", re.I)
+DOWNLOAD_RE = re.compile(
+    r"\b(?:curl|wget|Invoke-WebRequest|iwr)\b|\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b"
+    r"|\bnpx\s|\bnpm\s+(?:i|install)\s+(?:-g|--global)\b|\bpip3?\s+install\b|\bgo\s+install\b|\bgem\s+install\b")
+NOT_CODE_RE = re.compile(r"^\s*(?:#|description:|name:|default:)")
+NESTED_KINDS = (
+    ("unpinned", "Nested actions not pinned to a SHA", "Action (via)", "Ref"),
+    ("docker-tag", "Docker images on a tag, not a digest", "Action (via)", "Image"),
+    ("download", "Run steps that download and run something (heuristic)", "Action (via)", "Line"),
+)
+MAX_DEPTH = 5
+
+
+class Finding:
+    def __init__(self, kind, chain, where, what):
+        self.kind, self.chain, self.where, self.what = kind, list(chain), where, what
+
+
+def short(ref):
+    return ref[:12] if SHA_RE.match(ref) else ref
+
+
+def is_digest(image):
+    return "@sha256:" in image
+
+
+def audit_nested(occs, gh):
+    """Findings and errors for everything the scanned refs pull in, recursively."""
+    findings, errors, seen = [], [], set()
+    roots = {}
+    for o in occs:
+        roots.setdefault((o.ref.owner, o.ref.repo, o.ref.subpath, o.ref.version), o)
+    for (owner, repo, sub, ref), o in sorted(roots.items()):
+        head = "%s/%s%s@%s" % (owner, repo, sub, short(ref)) + (" (%s)" % o.label if o.label != ref else "")
+        _audit(gh, owner, repo, sub, ref, [head], findings, errors, seen, 0)
+    return findings, errors
+
+
+def _audit(gh, owner, repo, sub, ref, chain, findings, errors, seen, depth):
+    key = (owner.lower(), repo.lower(), sub, ref)
+    if key in seen or depth > MAX_DEPTH:
+        return
+    seen.add(key)
+    sub = sub.strip("/")
+    try:
+        if re.search(r"\.ya?ml$", sub):  # a reusable workflow
+            path, text = sub, gh.file(owner, repo, sub, ref)
+        else:
+            for name in ("action.yml", "action.yaml"):
+                path = posixpath.join(sub, name) if sub else name
+                text = gh.file(owner, repo, path, ref)
+                if text is not None:
+                    break
+        if text is None:
+            errors.append("%s: no action.yml in %s/%s%s at %s" % (
+                " > ".join(chain), owner, repo, "/" + sub if sub else "", short(ref)))
+            return
+    except ResolveError as e:
+        errors.append(str(e))
+        return
+
+    def where(f, i):
+        return "%s/%s/%s:%d" % (owner, repo, f, i + 1)
+
+    dockerfiles = []
+    for i, line in enumerate(text.splitlines()):
+        m = USES_RE.match(line)
+        if m:
+            target = m.group(2)
+            if target.startswith("docker://"):
+                if not is_digest(target):
+                    findings.append(Finding("docker-tag", chain, where(path, i), target))
+                continue
+            r = parse_ref(target)
+            if not r:
+                continue  # ./local: resolved against the caller's workspace, scanned there
+            if not SHA_RE.match(r.version):
+                findings.append(Finding("unpinned", chain, where(path, i), target))
+            label, _ = comment_label(m.group(4))
+            nxt = "%s%s@%s" % (r.action, r.subpath, short(r.version)) + (" (%s)" % label if label else "")
+            _audit(gh, r.owner, r.repo, r.subpath, r.version, chain + [nxt], findings, errors, seen, depth + 1)
+            continue
+        m = IMAGE_RE.match(line)
+        if m:
+            image = m.group(1)
+            if image.startswith("docker://"):
+                if not is_digest(image):
+                    findings.append(Finding("docker-tag", chain, where(path, i), image))
+            elif image == "Dockerfile" or image.endswith("/Dockerfile") or image.startswith("./"):
+                dockerfiles.append(posixpath.normpath(posixpath.join(posixpath.dirname(path), image)))
+            elif "${{" not in image and not is_digest(image):
+                findings.append(Finding("docker-tag", chain, where(path, i), image))
+            continue
+        if not NOT_CODE_RE.match(line) and DOWNLOAD_RE.search(line):
+            findings.append(Finding("download", chain, where(path, i), line.strip()[:140]))
+    for df in dockerfiles:
+        try:
+            dtext = gh.file(owner, repo, df, ref)
+        except ResolveError as e:
+            errors.append(str(e))
+            continue
+        if dtext is None:
+            errors.append("%s: no %s at %s" % (" > ".join(chain), df, short(ref)))
+            continue
+        stages = set()
+        for i, line in enumerate(dtext.splitlines()):
+            m = FROM_RE.match(line)
+            if m:
+                image = m.group(1)
+                if m.group(2):
+                    stages.add(m.group(2).lower())
+                if image.lower() not in stages and image.lower() != "scratch" and not is_digest(image) and "$" not in image:
+                    findings.append(Finding("docker-tag", chain, where(df, i), "FROM " + image))
+            elif not line.lstrip().startswith("#") and DOWNLOAD_RE.search(line):
+                findings.append(Finding("download", chain, where(df, i), line.strip()[:140]))
+
+
+def nested_markdown(findings, errors):
+    L = ["", "### Inside the pinned actions", "",
+         "What the actions pull in themselves; Dependabot and Renovate don't look here. "
+         "A finding is the action author's to fix: pick another action, pin a fork, or accept it."]
+    if not findings and not errors:
+        L += ["", "Nothing found: every nested action is pinned to a SHA and every image to a digest."]
+    elif not findings:
+        L += ["", "Nothing found in what could be read."]
+    if errors:
+        L += ["", "#### Could not audit (%d)" % len(errors), ""] + ["- %s" % e for e in errors]
+    for kind, title, col, what in NESTED_KINDS:
+        rows = [f for f in findings if f.kind == kind]
+        if not rows:
+            continue
+        L += ["", "#### %s (%d)" % (title, len(rows)), "", "| %s | Where | %s |" % (col, what), "|---|---|---|"]
+        for f in rows:
+            L.append("| %s | `%s` | `%s` |" % (" > ".join("`%s`" % c for c in f.chain), f.where, f.what.replace("|", "\\|")))
+    return L
+
+
+# ---------------------------------------------------------------- commands
+
+def color(code, s):
+    return "\033[%sm%s\033[0m" % (code, s) if sys.stdout.isatty() and not os.environ.get("NO_COLOR") else s
+
+
+def rel(path, root):
+    return os.path.relpath(path, root)
+
+
+def cmd_pin(ctx, check):
+    scan, gh = ctx.scan, ctx.gh
+    changes, errors = [], []
+    already = 0
+    for o in scan.occs:
+        if o.pinned:
+            already += 1
+            continue
+        try:
+            sha, _ = gh.commit(o.ref.owner, o.ref.repo, o.ref.version)
+        except ResolveError as e:
+            errors.append("%s:%d: %s" % (rel(o.file, ctx.root), o.index + 1, e))
+            continue
+        before = scan.lines[o.file][o.index].strip()
+        if not check:
+            scan.set_line(o, sha, o.ref.version)
+        changes.append((o, before, "%s%s@%s # %s" % (o.ref.action, o.ref.subpath, sha, o.ref.version)))
+    if not check:
+        scan.write(sorted({o.file for o, _, _ in changes}))
+
+    print(color("34", "### Pin GitHub Actions%s ###" % (" (check)" if check else "")))
+    ctx.print_header()
+    if already:
+        print(color("90", "Already pinned to a SHA: %d reference(s)" % already))
+    if changes:
+        print("\n%s (%d):" % (color("33", "Unpinned references") if check else color("32", "Pinned"), len(changes)))
+        for o, before, after in changes:
+            print("  %s:%d\n    %s  ->  %s" % (rel(o.file, ctx.root), o.index + 1,
+                                              before.split("uses:", 1)[-1].strip(), after))
+    elif not errors:
+        print(color("32", "\nNothing to pin: every third-party action is at a SHA."))
+    ctx.print_errors(errors)
+    if errors:
+        return 2
+    if check and changes:
+        print(color("33", "\n--check: the references above are not pinned to a SHA."), file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_update(ctx, args):
+    scan = ctx.scan
+    occs = scan.occs
+    if args.action:
+        occs = [o for o in occs if o.ref.action.lower() == args.action.lower()]
+        if not occs:
+            print("Action %s is not in the scanned files (or is first-party; see --include-first-party)."
+                  % args.action, file=sys.stderr)
+            return 1
+    analyses = analyze(occs, ctx.gh, args.min_age_hours, args.allow_major, ctx.now)
+    updatable = [a for a in analyses if a.status == "update"]
+    changed = 0
+    if args.force:
+        dirty = set()
+        for a in updatable:
+            for o in a.occs:
+                if _needs(o, a.target):
+                    scan.set_line(o, a.target[1], a.target[0])
+                    dirty.add(o.file)
+                    changed += 1
+        scan.write(sorted(dirty))
+
+    print(color("34", "### Update GitHub Actions %s ###" % ("(applying --force)" if args.force else "(dry run)")))
+    ctx.print_header()
+    print("Cooldown %sh; scope: %s%s" % (args.min_age_hours,
+          "all majors" if args.allow_major else "same major (--allow-major to cross)",
+          "; only " + args.action if args.action else ""))
+    for a in analyses:
+        print("\n" + color("36", a.action))
+        if a.current:
+            note = [m for m in a.majors if m > a.current.major]
+            print("  current: %s; majors available: %s%s" % (a.label, ", ".join(map(str, a.majors)) or "-",
+                  color("90", "  (newer major %s: --allow-major)" % ", ".join(map(str, note))) if note and not args.allow_major else ""))
+        else:
+            print("  current: %s (follows the ref, not tags)" % a.label)
+        if a.status == "update":
+            t = a.target
+            print("  %s: %s -> %s  %s" % (color("32", "updated" if args.force else "would update"), a.label, t[0],
+                  color("90", "[commit %dh old, sha %s]" % (age_hours(t[2], ctx.now), t[1][:12]))))
+        if a.held:
+            print(color("33", "  held: %s is %dh old (< %sh)%s" % (a.held[0], a.held[1], args.min_age_hours,
+                  "" if a.status == "update" else ", keeping " + a.label)))
+        if a.status == "no-tags":
+            print(color("90", "  no release tags in scope"))
+        elif a.status == "error":
+            print(color("31", "  " + a.error))
+        elif a.status == "uptodate" and not a.held:
+            print(color("90", "  up to date"))
+    errors = [a.error for a in analyses if a.status == "error"]
+    if updatable:
+        if args.force:
+            print(color("32", "\nUpdated %d action(s), %d reference(s). Review: git diff -- .github" % (len(updatable), changed)))
+        else:
+            print(color("33", "\nDry run: %d action(s) would be updated. --force writes them." % len(updatable)))
+    elif not errors:
+        print(color("32", "\nNo matured updates."))
+    ctx.print_errors(errors)
+    return 2 if errors else 0
+
+
+def build_report(ctx, min_age, nested=True):
+    """Markdown report; returns (markdown, unpinned count, error count, nested findings)."""
+    scan, gh, now = ctx.scan, ctx.gh, ctx.now
+    L = ["## GitHub Actions pinning report", ""]
+    L.append("Repo `%s`, %d workflow file(s), cooldown %sh, gha-pin %s, %s." % (
+        ctx.slug or os.path.basename(ctx.root), len(scan.files), min_age, VERSION, now.strftime("%Y-%m-%d %H:%M UTC")))
+    unpinned = [o for o in scan.occs if not o.pinned]
+    errors, pins = [], {}
+    for o in unpinned:
+        try:
+            pins[id(o)] = "`%s # %s`" % (gh.commit(o.ref.owner, o.ref.repo, o.ref.version)[0], o.ref.version)
+        except ResolveError as e:
+            errors.append(str(e))
+    analyses = analyze(scan.occs, gh, min_age, False, now, want_newer_major=True)
+    for a in analyses:
+        if a.error and a.error not in errors:
+            errors.append(a.error)
+    updates = [a for a in analyses if a.status == "update" and any(o.pinned for o in a.occs)]
+    held = [a for a in analyses if a.held]
+    newer_major = [a for a in analyses if a.newer_major]
+    findings, nested_errors = audit_nested(scan.occs, gh) if nested else ([], [])
+    L += ["", "| Finding | Count |", "|---|---|",
+          "| Unpinned refs | %d |" % len(unpinned),
+          "| Updates within the major | %d |" % len(updates),
+          "| Newer major available | %d |" % len(newer_major),
+          "| Held by the cooldown | %d |" % len(held),
+          "| Could not resolve | %d |" % len(errors)]
+    if nested:
+        L += ["| Inside actions: %s | %d |" % (t.split(",")[0].lower(), len([f for f in findings if f.kind == k]))
+              for k, t, _, _ in NESTED_KINDS]
+
+    def where(occs):
+        return "<br>".join("`%s:%d`" % (rel(o.file, ctx.root), o.index + 1) for o in occs)
+
+    if unpinned:
+        L += ["", "### Unpinned refs", "", "Run `gha-pin pin` to pin them.", "",
+              "| Ref | Where | Pin to |", "|---|---|---|"]
+        for o in unpinned:
+            L.append("| `%s%s@%s` | %s | %s |" % (o.ref.action, o.ref.subpath, o.ref.version, where([o]),
+                                                  pins.get(id(o), "could not resolve")))
+    if updates:
+        L += ["", "### Updates within the major", "", "Past the cooldown; `gha-pin update --force` applies them.", "",
+              "| Action | Now | Newest past the cooldown | Commit age |", "|---|---|---|---|"]
+        for a in updates:
+            L.append("| `%s` | %s | %s (`%s`) | %dh |" % (a.action, a.label, a.target[0], a.target[1][:12], age_hours(a.target[2], now)))
+    if newer_major:
+        L += ["", "### Newer major available", "", "Breaking changes possible; read the release notes, then `gha-pin update --allow-major --action OWNER/REPO --force`.", "",
+              "| Action | Now | Newest | Commit age |", "|---|---|---|---|"]
+        for a in newer_major:
+            t = a.newer_major
+            L.append("| `%s` | %s | %s%s | %dh |" % (a.action, a.label, t[0],
+                     "" if is_mature(t[2], min_age, now) else " (inside the cooldown)", age_hours(t[2], now)))
+    if held:
+        L += ["", "### Held by the cooldown", "", "Newer, but its commit is younger than %sh." % min_age, "",
+              "| Action | Now | Held | Commit age |", "|---|---|---|---|"]
+        for a in held:
+            L.append("| `%s` | %s | %s | %dh |" % (a.action, a.label, a.held[0], a.held[1]))
+    if nested:
+        L += nested_markdown(findings, nested_errors)
+    if errors:
+        L += ["", "### Could not resolve", ""] + ["- %s" % e for e in errors]
+    if scan.first_party:
+        L += ["", "<details><summary>First-party refs, not pinned by policy (%d)</summary>" % len(scan.first_party), ""]
+        L += ["- `%s`" % r for r in sorted(scan.first_party)] + ["", "</details>"]
+    if not (unpinned or updates or newer_major or held or errors):
+        L += ["", "All third-party actions are pinned and current."]
+    return "\n".join(L) + "\n", len(unpinned), len(errors), findings
+
+
+def cmd_report(ctx, args):
+    md, unpinned, errors, findings = build_report(ctx, args.min_age_hours, not args.no_nested)
+    out = args.summary or os.environ.get("GITHUB_STEP_SUMMARY")
+    if out:
+        with open(out, "a", encoding="utf-8") as fh:
+            fh.write(md)
+    sys.stdout.write(md)
+    if errors:
+        return 2
+    if args.fail_on_unpinned and unpinned:
+        return 1
+    return 1 if args.fail_on_nested and any(f.kind != "download" for f in findings) else 0
+
+
+def cmd_audit(ctx, args):
+    findings, errors = audit_nested(ctx.scan.occs, ctx.gh)
+    L = ["## Nested dependencies of the GitHub Actions in `%s`" % (ctx.slug or os.path.basename(ctx.root))]
+    L += nested_markdown(findings, errors)
+    sys.stdout.write("\n".join(L) + "\n")
+    if errors:
+        return 2
+    return 1 if args.fail and any(f.kind != "download" for f in findings) else 0
+
+
+# ---------------------------------------------------------------- main
+
+def git(root, *a):
+    p = subprocess.run(["git", "-C", root] + list(a), capture_output=True, text=True)
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def repo_slug(root):
+    env = os.environ.get("GITHUB_REPOSITORY")
+    url = git(root, "remote", "get-url", "origin")
+    m = re.match(r"^(?:(?:ssh://)?[\w.-]+@github[\w.-]*[:/]|https://(?:[^@/]+@)?github\.com/)([\w.-]+)/([\w.-]+?)(?:\.git)?/?$", url)
+    return "%s/%s" % m.groups() if m else env
+
+
+class Ctx:
+    def __init__(self, args):
+        self.root = os.path.abspath(args.repo or git(os.getcwd(), "rev-parse", "--show-toplevel") or os.getcwd())
+        self.slug = repo_slug(self.root)
+        owner = args.owner or (self.slug.split("/")[0] if self.slug else None)
+        if args.paths:
+            roots = [os.path.abspath(p) for p in args.paths]
+        else:
+            roots = [os.path.join(self.root, ".github")] + [
+                os.path.join(self.root, f) for f in ("action.yml", "action.yaml") if os.path.isfile(os.path.join(self.root, f))]
+        self.roots = roots
+        files = sorted({f for r in roots for f in yaml_files(r)})
+        self.scan = Scan(files, owner, args.include_first_party)
+        self.owner = owner
+        self.gh = GitHub(self.slug, args.anonymous)
+        self.now = dt.datetime.now(dt.timezone.utc)
+        self.include_first_party = args.include_first_party
+
+    def print_header(self):
+        print("Scanned %d YAML file(s) under %s; GitHub: %s" % (
+            len(self.scan.files), ", ".join(rel(r, os.getcwd()) for r in self.roots), self.gh.describe()))
+        if self.scan.skipped:
+            print(color("90", "Skipped (local / docker): " + ", ".join(sorted(self.scan.skipped))))
+        if self.scan.first_party:
+            print(color("90", "First-party (%s, --include-first-party to pin): %d ref(s)" % (self.owner, len(self.scan.first_party))))
+
+    def print_errors(self, errors):
+        if errors:
+            print(color("31", "\nCould not resolve %d ref(s):" % len(errors)), file=sys.stderr)
+            for e in errors:
+                print("  " + e, file=sys.stderr)
+
+
+def main(argv=None):
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("paths", nargs="*", help="files or directories (default: <repo>/.github, root action.yml)")
+    common.add_argument("--repo", help="repository root (default: the git top level of the cwd)")
+    common.add_argument("--owner", help="first-party GitHub owner (default: from origin)")
+    common.add_argument("--include-first-party", action="store_true", help="pin and update first-party refs too")
+    common.add_argument("--anonymous", action="store_true", help="unauthenticated GitHub API (60 requests/hour)")
+    cooldown = argparse.ArgumentParser(add_help=False)
+    cooldown.add_argument("--min-age-hours", type=float, default=72, help="cooldown in hours (default 72)")
+
+    p = argparse.ArgumentParser(prog="gha-pin", description=__doc__.split("\n\n")[0])
+    p.add_argument("--version", action="version", version="gha-pin " + VERSION)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sp = sub.add_parser("pin", parents=[common], help="pin third-party refs to commit SHAs")
+    sp.add_argument("--check", action="store_true", help="report only; exit 1 if anything is unpinned")
+    sub.add_parser("check", parents=[common], help="same as pin --check")
+    su = sub.add_parser("update", parents=[common, cooldown], help="move pins to newer matured tags (dry run)")
+    su.add_argument("--force", action="store_true", help="write the updates")
+    su.add_argument("--allow-major", action="store_true", help="cross major versions")
+    su.add_argument("--action", help="only this action (owner/repo)")
+    sr = sub.add_parser("report", parents=[common, cooldown], help="Markdown pinning report; changes nothing")
+    sr.add_argument("--summary", help="append the report to this file (default: $GITHUB_STEP_SUMMARY)")
+    sr.add_argument("--fail-on-unpinned", action="store_true", help="exit 1 if a ref is unpinned")
+    sr.add_argument("--no-nested", action="store_true", help="skip the audit of what the actions pull in")
+    sr.add_argument("--fail-on-nested", action="store_true",
+                    help="exit 1 on an unpinned nested action or a Docker image on a tag")
+    sa = sub.add_parser("audit", parents=[common], help="only the nested audit: what the actions pull in")
+    sa.add_argument("--fail", action="store_true", help="exit 1 on an unpinned nested action or image tag")
+    args = p.parse_args(argv)
+    if getattr(args, "min_age_hours", 0) < 0:
+        p.error("--min-age-hours must be >= 0")
+
+    ctx = Ctx(args)
+    if not ctx.scan.files:
+        print("No YAML files under %s" % ", ".join(ctx.roots), file=sys.stderr)
+        return 1
+    if args.cmd in ("pin", "check"):
+        return cmd_pin(ctx, args.cmd == "check" or args.check)
+    if args.cmd == "update":
+        return cmd_update(ctx, args)
+    if args.cmd == "audit":
+        return cmd_audit(ctx, args)
+    return cmd_report(ctx, args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

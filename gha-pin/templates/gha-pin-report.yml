@@ -1,0 +1,19 @@
+# .github/workflows/gha-pin-report.yml in each repo: the weekly pinning report.
+# Template: nasmorn/actions gha-pin/templates/gha-pin-report.yml. Replace <SHA> with a
+# nasmorn/actions commit that has gha-pin/ (see gha-pin/README.md, "The report in CI").
+name: Actions pinning report
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 6 * * 1" # Mondays 06:23 UTC
+permissions:
+  contents: read
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: nasmorn/actions/gha-pin@<SHA> # main
