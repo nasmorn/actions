@@ -67,8 +67,10 @@ updates them too. The owner comes from `origin` (`--owner` overrides).
 The first that applies:
 
 1. `$GH_TOKEN` or `$GITHUB_TOKEN`: REST directly (CI, or an explicit token).
-2. `gh api` with `GH_REPO` set to the scanned repo. In an agent session the agentgh `gh`
-   then hands out that project's token (an App token for the repo, which can read public
+2. `gh api` with `GH_REPO` set to the scanned repo. In an agent session (`AGENTGH_CAP`
+   set) it runs agentgh's wrapper, `/usr/local/libexec/agentgh/bin/gh`, by its full path:
+   there `gh` is a shell function, which a subprocess never sees, and the plain gh on PATH
+   has no login. The wrapper hands out that project's token (an App token for the repo, which can read public
    action repos); for Roman it is his own `gh` login. Without `GH_REPO`, agentgh would ask
    for a token for `actions/checkout`, which no policy grants.
 3. `--anonymous` or no `gh`: unauthenticated REST, 60 requests an hour.
