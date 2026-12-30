@@ -414,6 +414,22 @@ class ExplainTest(unittest.TestCase):
                 gh.commit("actions", "checkout", "v9")
         self.assertIn("GitHub says not found", str(e.exception))
 
+    def test_agent_session_runs_the_agentgh_wrapper(self):
+        with mock.patch.dict(os.environ, {"AGENTGH_CAP": "cap"}), \
+                mock.patch.object(g.os, "access", return_value=True):
+            self.assertEqual(g.gh_binary(), g.AGENTGH_GH)
+        env = {k: v for k, v in os.environ.items() if k != "AGENTGH_CAP"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(g.shutil, "which", return_value="/opt/homebrew/bin/gh"):
+            self.assertEqual(g.gh_binary(), "/opt/homebrew/bin/gh")
+        gh = g.GitHub("nasmorn/demo")
+        gh.mode = "gh"
+        done = mock.Mock(returncode=0, stdout='{"sha": "%s", "commit": {"committer": {"date": "2026-01-01T00:00:00Z"}}}' % sha(1), stderr="")
+        with mock.patch.object(g, "gh_binary", return_value=g.AGENTGH_GH), \
+                mock.patch.object(g.subprocess, "run", return_value=done) as run:
+            gh.commit("actions", "checkout", "v4")
+        self.assertEqual(run.call_args.args[0][0], g.AGENTGH_GH)
+
     def test_token_from_env(self):
         with mock.patch.dict(os.environ, {"GH_TOKEN": "t"}):
             self.assertEqual(g.GitHub("a/b").mode, "token")

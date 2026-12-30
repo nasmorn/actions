@@ -50,7 +50,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
+# In an agent shell `gh` is a shell function around this wrapper, which a subprocess never
+# sees: it would find the plain gh, which has no login there.
+AGENTGH_GH = "/usr/local/libexec/agentgh/bin/gh"
 SHA_RE = re.compile(r"^[0-9a-f]{40}$", re.I)
 # (1) prefix up to `uses:` and an optional opening quote, (2) the ref, (3) closing quote and
 # spaces, (4) an existing comment.
@@ -229,7 +232,7 @@ class GitHub:
         self.token = None if anonymous else (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN"))
         if self.token:
             self.mode = "token"
-        elif not anonymous and shutil.which("gh"):
+        elif not anonymous and gh_binary():
             self.mode = "gh"  # agentgh's gh in an agent session, else the owner's own login
         else:
             self.mode = "anonymous"
@@ -237,7 +240,7 @@ class GitHub:
 
     def describe(self):
         return {"token": "token from $GH_TOKEN/$GITHUB_TOKEN",
-                "gh": "gh api (GH_REPO=%s)" % (self.repo_slug or "cwd origin"),
+                "gh": "%s api (GH_REPO=%s)" % (gh_binary(), self.repo_slug or "cwd origin"),
                 "anonymous": "unauthenticated (60 requests/hour)"}[self.mode]
 
     def get(self, path, what):
@@ -261,7 +264,7 @@ class GitHub:
         env = dict(os.environ)
         if self.repo_slug:
             env["GH_REPO"] = self.repo_slug  # agentgh: token for this project's repo
-        p = subprocess.run(["gh", "api", path], capture_output=True, text=True, env=env)
+        p = subprocess.run([gh_binary(), "api", path], capture_output=True, text=True, env=env)
         if p.returncode == 0:
             return json.loads(p.stdout or "null")
         err = (p.stderr or p.stdout).strip()
@@ -317,6 +320,13 @@ class GitHub:
                 page += 1
             self._tags[key] = out
         return self._tags[key]
+
+
+def gh_binary():
+    """The gh to run: agentgh's wrapper in an agent session (AGENTGH_CAP set), else gh on PATH."""
+    if os.environ.get("AGENTGH_CAP") and os.access(AGENTGH_GH, os.X_OK):
+        return AGENTGH_GH
+    return shutil.which("gh")
 
 
 def explain(what, code, body, remaining, mode):
